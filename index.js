@@ -41,6 +41,11 @@ function isReservedSlug(slug) {
   return RESERVED_SLUGS.has(slug);
 }
 
+// Ältere Seiten haben kein "published"-Feld und waren immer öffentlich.
+function isPublished(meta) {
+  return Boolean(meta) && meta.published !== false;
+}
+
 function base64Url(bytes) {
   const view = bytes instanceof ArrayBuffer
     ? new Uint8Array(bytes)
@@ -593,6 +598,8 @@ button:hover,.button:hover{filter:brightness(1.12)}
 .secondary{background:#263653}
 .danger{background:#a52b36}
 .muted{color:#9aa9c2;font-size:14px}
+.badge{display:inline-block;margin-left:8px;padding:2px 8px;border-radius:20px;background:#263653;color:#c3cfe4;font-size:12px;font-weight:700;vertical-align:middle}
+.badge.live{background:#1d4d36;color:#8be0b0}
 h1{letter-spacing:-1px}
 @media(max-width:700px){
 .grid{grid-template-columns:1fr}
@@ -879,10 +886,15 @@ function dashboard(user, pages, pagesOrigin, credits) {
 <article class="card row">
 <div>
 <strong>${escapeHtml(page.slug)}</strong>
-<div class="muted">${escapeHtml(pagesOrigin)}/${escapeHtml(page.slug)}</div>
+${page.published
+  ? `<span class="badge live">Veröffentlicht</span>${page.hasChanges ? '<span class="badge">Unveröffentlichte Änderungen</span>' : ''}`
+  : '<span class="badge">Entwurf</span>'}
+<div class="muted">${page.published
+  ? `${escapeHtml(pagesOrigin)}/${escapeHtml(page.slug)}`
+  : 'Nur für dich sichtbar – noch nicht veröffentlicht.'}</div>
 </div>
 <div class="actions">
-<a class="button secondary" href="${escapeHtml(pagesOrigin)}/${encodeURIComponent(page.slug)}" target="_blank" rel="noopener noreferrer">Ansehen</a>
+${page.published ? `<a class="button secondary" href="${escapeHtml(pagesOrigin)}/${encodeURIComponent(page.slug)}" target="_blank" rel="noopener noreferrer">Ansehen</a>` : ''}
 <a class="button" href="/dashboard/edit/${encodeURIComponent(page.slug)}">Bearbeiten</a>
 <button class="danger" type="button" data-delete-page="${escapeHtml(page.slug)}">Löschen</button>
 </div>
@@ -1020,15 +1032,16 @@ body{overflow:hidden}
 </section>
 </div>
 
-<div class="status"><span id="position">Zeile 1, Spalte 1</span></div>
+<div class="status" style="display:flex;justify-content:space-between"><span id="position">Zeile 1, Spalte 1</span><span id="pubstatus"></span></div>
 </div>
 
 <script>
 window.__GETVEXEL_PROJECT__=${projectJson};
 window.__GETVEXEL_EDIT__=${isExistingPage ? 'true' : 'false'};
+window.__GETVEXEL_PUBLISHED__=${page?.published ? 'true' : 'false'};
 window.__GETVEXEL_PAGES_ORIGIN__=${JSON.stringify(pagesOrigin).replace(/</g, '\\u003C')};
 </script>
-<script src="/editor.js?v=20261205-1" defer></script>
+<script src="/editor.js?v=20261205-2" defer></script>
 `);
 }
 
@@ -1175,6 +1188,7 @@ function editorScript() {
       code.addEventListener('input', () => {
         dirty = true;
         editVersion++;
+        updatePublishStatus();
         saveCurrent();
         updateCursor();
         updatePreview();
@@ -1205,7 +1219,17 @@ function editorScript() {
         updatePreview
       );
 
-      async function saveProject() {
+      let published = Boolean(window.__GETVEXEL_PUBLISHED__);
+
+      function updatePublishStatus() {
+        const el = document.querySelector('#pubstatus');
+        if (!el) return;
+        el.textContent = published
+          ? (dirty ? 'Veröffentlicht · ungespeicherte Änderungen' : 'Veröffentlicht')
+          : 'Entwurf – nicht öffentlich';
+      }
+
+      async function saveProject(publish) {
         if (saving) return null;
 
         saveCurrent();
@@ -1245,7 +1269,8 @@ function editorScript() {
               },
               body: JSON.stringify({
                 slug,
-                project: files
+                project: files,
+                publish: publish === true
               })
             }
           );
@@ -1259,6 +1284,8 @@ function editorScript() {
           // Änderungen während des Speicherns bleiben ungespeichert markiert.
           dirty = editVersion !== savedVersion;
           window.__GETVEXEL_EDIT__ = true;
+          if (publish === true) published = true;
+          updatePublishStatus();
 
           if (slugInput) {
             slugInput.value = slug;
@@ -1280,10 +1307,14 @@ function editorScript() {
       document.querySelector('#save')?.addEventListener(
         'click',
         async () => {
-          const result = await saveProject();
+          const result = await saveProject(false);
 
           if (result) {
-            alert('Deine Website wurde gespeichert.');
+            alert(
+              published
+                ? 'Entwurf gespeichert. Die öffentliche Version bleibt unverändert, bis du auf „Veröffentlichen“ klickst.'
+                : 'Entwurf gespeichert. Die Seite ist noch nicht öffentlich.'
+            );
           }
         }
       );
@@ -1302,7 +1333,7 @@ function editorScript() {
             );
           }
 
-          const result = await saveProject();
+          const result = await saveProject(true);
 
           if (!result) {
             if (popup && !popup.closed) popup.close();
@@ -1319,7 +1350,7 @@ function editorScript() {
             popup.location.replace(target);
           } else {
             alert(
-              'Deine Website wurde gespeichert. Öffne sie hier:\n' +
+              'Deine Website wurde veröffentlicht. Öffne sie hier:\n' +
               target
             );
           }
@@ -1327,6 +1358,7 @@ function editorScript() {
       );
 
       openFile('html');
+      updatePublishStatus();
     }
 
     if (document.readyState === 'loading') {
@@ -1408,7 +1440,15 @@ async function listUserPages(env, ownerSub) {
   const checked = await Promise.all(
     [...slugs].map(async slug => {
       const meta = await env.PAGES_KV.get(`meta:${slug}`, 'json');
-      return meta && meta.owner === ownerSub ? { slug } : null;
+      return meta && meta.owner === ownerSub
+        ? {
+            slug,
+            published: isPublished(meta),
+            hasChanges: isPublished(meta) &&
+              Boolean(meta.publishedAt) &&
+              meta.updatedAt > meta.publishedAt
+          }
+        : null;
     })
   );
 
@@ -1762,7 +1802,8 @@ export default {
             editorPage({
               slug,
               html: html || '',
-              project
+              project,
+              published: isPublished(meta)
             }, getPagesOrigin(env, url)),
             { headers: privateHeaders() }
           );
@@ -2331,21 +2372,31 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
 
           // Projekt speichern
 
-          try {
-            const html = combineProject(project);
+          const publish = body.publish === true;
 
-            await env.PAGES_KV.put(`page:${name}`, html);
+          try {
+            // Öffentlich wird die Seite nur beim Veröffentlichen.
+            if (publish) {
+              await env.PAGES_KV.put(
+                `page:${name}`,
+                combineProject(project)
+              );
+            }
 
             await env.PAGES_KV.put(
               `project:${name}`,
               JSON.stringify(project)
             );
 
+            const now = Date.now();
+
             await env.PAGES_KV.put(
               `meta:${name}`,
               JSON.stringify({
                 owner: user.sub,
-                updatedAt: Date.now()
+                updatedAt: now,
+                published: publish,
+                ...(publish ? { publishedAt: now } : {})
               })
             );
 
@@ -2376,7 +2427,8 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
 
           return jsonResponse({
             success: true,
-            slug: name
+            slug: name,
+            published: publish
           });
         }
 
@@ -2417,26 +2469,41 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
             return textResponse(error.message, 400);
           }
 
-          const html = combineProject(project);
+          const publish = body.publish === true;
+          const now = Date.now();
 
-          await env.PAGES_KV.put(`page:${slug}`, html);
+          // Speichern ändert nur den Entwurf. Die öffentliche
+          // Version wird erst beim Veröffentlichen ersetzt.
+          if (publish) {
+            await env.PAGES_KV.put(
+              `page:${slug}`,
+              combineProject(project)
+            );
+          }
 
           await env.PAGES_KV.put(
             `project:${slug}`,
             JSON.stringify(project)
           );
 
+          const published = publish || isPublished(meta);
+
           await env.PAGES_KV.put(
             `meta:${slug}`,
             JSON.stringify({
               owner: user.sub,
-              updatedAt: Date.now()
+              updatedAt: now,
+              published,
+              ...(publish
+                ? { publishedAt: now }
+                : meta.publishedAt ? { publishedAt: meta.publishedAt } : {})
             })
           );
 
           return jsonResponse({
             success: true,
-            slug
+            slug,
+            published
           });
         }
 
