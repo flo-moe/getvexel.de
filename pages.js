@@ -18,7 +18,15 @@ export default {
       return new Response(bytes, { headers: { 'Content-Type': asset.type, 'Cache-Control': 'public, max-age=31536000, immutable', 'X-Content-Type-Options': 'nosniff' } });
     }
 
-    const html = await env.PAGES_KV.get(`page:${path}`);
+    let html = await env.PAGES_KV.get(`page:${path}`);
+
+    // Ältere Seiten wurden direkt unter ihrem Namen gespeichert.
+    // Nur gültige Seitennamen zulassen, damit keine internen Schlüssel
+    // (meta:, project:, asset:, owner:) ausgeliefert werden.
+    if (html === null && /^[a-z0-9_-]{1,80}$/.test(path)) {
+      html = await env.PAGES_KV.get(path);
+    }
+
     if (html === null) {
       return new Response('404 – Diese Seite existiert nicht.', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
     }

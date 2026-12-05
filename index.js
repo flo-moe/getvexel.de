@@ -7,6 +7,7 @@ const MAX_PROJECT_SIZE = 1_000_000;
 const MAX_REQUEST_SIZE = 1_200_000;
 const MAX_IMAGE_SIZE = 2_097_152;
 const DEFAULT_CREDITS = 5000;
+const MAX_IMAGES_PER_USER = 50;
 
 // ============================================================
 // HILFSFUNKTIONEN
@@ -29,6 +30,15 @@ function cleanSlug(value) {
     .replace(/\s+/g, '-')
     .replace(/[^a-z0-9-_]/g, '')
     .slice(0, 80);
+}
+
+// Namen, die auf der Hauptdomain interne Routen sind.
+const RESERVED_SLUGS = new Set([
+  'dashboard', 'databases', 'auth', 'api', 'assets', 'editor', 'editorjs'
+]);
+
+function isReservedSlug(slug) {
+  return RESERVED_SLUGS.has(slug);
 }
 
 function base64Url(bytes) {
@@ -456,17 +466,16 @@ function combineProject(project) {
   if (/<html[\s>]/i.test(html)) {
     let output = html;
 
+    // Muss sich genauso verhalten wie updatePreview() im Editor,
+    // damit Vorschau und veröffentlichte Seite übereinstimmen.
     if (css) {
       if (/<\/head>/i.test(output)) {
         output = output.replace(
           /<\/head>/i,
-          `<style>${css}</style></head>`
+          () => `<style>${css}</style></head>`
         );
       } else {
-        output = output.replace(
-          /<head[^>]*>/i,
-          match => match + `<style>${css}</style>`
-        );
+        output += `<style>${css}</style>`;
       }
     }
 
@@ -476,7 +485,7 @@ function combineProject(project) {
       if (/<\/body>/i.test(output)) {
         output = output.replace(
           /<\/body>/i,
-          script + '</body>'
+          () => script + '</body>'
         );
       } else {
         output += script;
@@ -926,7 +935,7 @@ document.querySelectorAll('[data-delete-page]').forEach(button => {
 // EDITOR
 // ============================================================
 
-function editorPage(page = null) {
+function editorPage(page = null, pagesOrigin = '') {
   const slug = page?.slug || '';
 
   const project = page?.project
@@ -1017,8 +1026,9 @@ body{overflow:hidden}
 <script>
 window.__GETVEXEL_PROJECT__=${projectJson};
 window.__GETVEXEL_EDIT__=${isExistingPage ? 'true' : 'false'};
+window.__GETVEXEL_PAGES_ORIGIN__=${JSON.stringify(pagesOrigin).replace(/</g, '\\u003C')};
 </script>
-<script src="/editor.js?v=20261122-5" defer></script>
+<script src="/editor.js?v=20261205-1" defer></script>
 `);
 }
 
@@ -1051,6 +1061,14 @@ function editorScript() {
       let active = 'html';
       let isExisting = Boolean(window.__GETVEXEL_EDIT__);
       let saving = false;
+      let dirty = false;
+      let editVersion = 0;
+
+      window.addEventListener('beforeunload', event => {
+        if (!dirty) return;
+        event.preventDefault();
+        event.returnValue = '';
+      });
 
       function saveCurrent() {
         files[active] = code.value;
@@ -1073,7 +1091,10 @@ function editorScript() {
       function updatePreview() {
         saveCurrent();
 
-        const css = files.css.replace(/<\/style/gi, '<\\/style');
+        // Muss sich genauso verhalten wie combineProject() auf dem Server.
+        const css = files.css
+          .replace(/<\/?style[^>]*>/gi, '')
+          .replace(/<\/style/gi, '<\\/style');
         const js = files.js.replace(/<\/script/gi, '<\\/script');
 
         let html;
@@ -1085,7 +1106,7 @@ function editorScript() {
             if (/<\/head>/i.test(html)) {
               html = html.replace(
                 /<\/head>/i,
-                '<style>' + css + '</style></head>'
+                () => '<style>' + css + '</style></head>'
               );
             } else {
               html += '<style>' + css + '</style>';
@@ -1099,7 +1120,7 @@ function editorScript() {
             if (/<\/body>/i.test(html)) {
               html = html.replace(
                 /<\/body>/i,
-                open + js + close + '</body>'
+                () => open + js + close + '</body>'
               );
             } else {
               html += open + js + close;
@@ -1152,6 +1173,8 @@ function editorScript() {
       });
 
       code.addEventListener('input', () => {
+        dirty = true;
+        editVersion++;
         saveCurrent();
         updateCursor();
         updatePreview();
@@ -1169,6 +1192,8 @@ function editorScript() {
         const end = code.selectionEnd;
 
         code.setRangeText('  ', start, end, 'end');
+        dirty = true;
+        editVersion++;
 
         saveCurrent();
         updateCursor();
@@ -1200,6 +1225,7 @@ function editorScript() {
         }
 
         saving = true;
+        const savedVersion = editVersion;
 
         const saveButton = document.querySelector('#save');
         const publishButton = document.querySelector('#publish');
@@ -1230,6 +1256,8 @@ function editorScript() {
           }
 
           isExisting = true;
+          // Änderungen während des Speicherns bleiben ungespeichert markiert.
+          dirty = editVersion !== savedVersion;
           window.__GETVEXEL_EDIT__ = true;
 
           if (slugInput) {
@@ -1281,14 +1309,18 @@ function editorScript() {
             return;
           }
 
-          const target = '/' + encodeURIComponent(result.slug);
+          // Direkt auf der Seiten-Domain öffnen, damit Namen wie
+          // "dashboard" nicht auf interne Routen der Hauptdomain fallen.
+          const target =
+            (window.__GETVEXEL_PAGES_ORIGIN__ || location.origin) +
+            '/' + encodeURIComponent(result.slug);
 
           if (popup && !popup.closed) {
             popup.location.replace(target);
           } else {
             alert(
-              'Deine Website wurde gespeichert. Öffne sie hier:\\n' +
-              location.origin + target
+              'Deine Website wurde gespeichert. Öffne sie hier:\n' +
+              target
             );
           }
         }
@@ -1340,8 +1372,22 @@ async function monthlyCredits(env, ownerSub) {
 
 async function listUserPages(env, ownerSub) {
   const prefix = `owner:${ownerSub}:`;
-  const pages = [];
+  const slugs = new Set();
 
+  // D1 ist sofort konsistent: neu erstellte Seiten erscheinen
+  // direkt, auch wenn die KV-Liste noch nicht aktualisiert ist.
+  if (env.DB) {
+    const result = await env.DB.prepare(
+      `SELECT slug FROM reserved_slugs
+       WHERE owner_sub=? AND status='complete'`
+    ).bind(ownerSub).all();
+
+    for (const row of result.results || []) {
+      slugs.add(row.slug);
+    }
+  }
+
+  // KV-Liste für ältere Seiten, die nicht in D1 stehen.
   let cursor;
 
   do {
@@ -1352,24 +1398,21 @@ async function listUserPages(env, ownerSub) {
     });
 
     for (const key of result.keys) {
-      const slug = key.name.slice(prefix.length);
-
-      const meta = await env.PAGES_KV.get(
-        `meta:${slug}`,
-        'json'
-      );
-
-      if (!meta || meta.owner !== ownerSub) continue;
-
-      const html = await env.PAGES_KV.get(`page:${slug}`);
-
-      if (html !== null) {
-        pages.push({ slug });
-      }
+      slugs.add(key.name.slice(prefix.length));
     }
 
     cursor = result.list_complete ? undefined : result.cursor;
   } while (cursor);
+
+  // Besitz parallel statt nacheinander prüfen.
+  const checked = await Promise.all(
+    [...slugs].map(async slug => {
+      const meta = await env.PAGES_KV.get(`meta:${slug}`, 'json');
+      return meta && meta.owner === ownerSub ? { slug } : null;
+    })
+  );
+
+  const pages = checked.filter(Boolean);
 
   pages.sort((a, b) => a.slug.localeCompare(b.slug));
 
@@ -1683,7 +1726,7 @@ export default {
         // Neues leeres Projekt
 
         if (path === 'dashboard/new') {
-          return new Response(editorPage(), {
+          return new Response(editorPage(null, getPagesOrigin(env, url)), {
             headers: privateHeaders()
           });
         }
@@ -1720,7 +1763,7 @@ export default {
               slug,
               html: html || '',
               project
-            }),
+            }, getPagesOrigin(env, url)),
             { headers: privateHeaders() }
           );
         }
@@ -2070,6 +2113,20 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
           return textResponse('Anmeldung erforderlich.', 401);
         }
 
+        // Bilder-Limit pro Nutzer. KV-Listen sind leicht verzögert,
+        // daher ist das ein weiches Limit – reicht gegen Massen-Uploads.
+        const existingImages = await env.PAGES_KV.list({
+          prefix: `asset-owner:${user.sub}:`,
+          limit: MAX_IMAGES_PER_USER
+        });
+
+        if (existingImages.keys.length >= MAX_IMAGES_PER_USER) {
+          return textResponse(
+            `Du kannst maximal ${MAX_IMAGES_PER_USER} Bilder hochladen.`,
+            409
+          );
+        }
+
         const contentLength = Number(
           request.headers.get('Content-Length') || 0
         );
@@ -2124,6 +2181,8 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
             data: btoa(binary)
           })
         );
+
+        await env.PAGES_KV.put(`asset-owner:${user.sub}:${id}`, '1');
 
         const pagesOrigin = getPagesOrigin(env, url);
 
@@ -2204,6 +2263,13 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
 
           if (!name) {
             return textResponse('Bitte einen Seitennamen eingeben.', 400);
+          }
+
+          if (isReservedSlug(name)) {
+            return textResponse(
+              'Dieser Seitenname ist für GetVexel reserviert. Bitte wähle einen anderen.',
+              400
+            );
           }
 
           let project;
@@ -2420,7 +2486,7 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
           path.startsWith('auth/') ||
           path.startsWith('api/') ||
           path.startsWith('dashboard/') ||
-          path.startsWith('editor')
+          isReservedSlug(path)
         ) {
           return textResponse('Seite nicht gefunden.', 404);
         }
