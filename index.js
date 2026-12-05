@@ -1689,8 +1689,17 @@ async function listUserPages(env, ownerSub) {
 // Eingebaute KI (Cloudflare Workers AI) – Anfragen pro Nutzer und Tag.
 const AI_DAILY_LIMIT = 20;
 const CLOUDFLARE_AI_MODEL = '@cf/qwen/qwen2.5-coder-32b-instruct';
-// Das eingebaute Modell hat ein kleines Kontextfenster.
+// Das Cloudflare-Modell hat ein kleines Kontextfenster.
 const CLOUDFLARE_AI_MAX_INPUT = 60_000;
+
+// Gemini wird als eingebaute KI genutzt, sobald das Secret
+// GEMINI_API_KEY gesetzt ist. Modell über die Variable GEMINI_MODEL änderbar.
+const GEMINI_DEFAULT_MODEL = 'gemini-3.1-flash-lite';
+const GEMINI_MAX_INPUT = 400_000;
+
+function builtInAiMaxInput(env) {
+  return env.GEMINI_API_KEY ? GEMINI_MAX_INPUT : CLOUDFLARE_AI_MAX_INPUT;
+}
 
 const ANTHROPIC_DEFAULT_MODEL = 'claude-opus-5-5';
 // Modelle, die Effort und serverseitige Fallbacks bei Ablehnungen kennen.
@@ -1820,6 +1829,70 @@ class AiError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+async function runGemini(env, message) {
+  const model = env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL;
+
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        // Schlüssel im Header statt in der URL, damit er nicht in Logs landet.
+        'x-goog-api-key': env.GEMINI_API_KEY
+      },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: AI_SYSTEM_PROMPT }] },
+        contents: [{ role: 'user', parts: [{ text: message }] }],
+        generationConfig: { maxOutputTokens: 32768 }
+      })
+    }
+  );
+
+  if (response.status === 429) {
+    throw new AiError(
+      'Die GetVexel-KI ist gerade ausgelastet. Bitte später erneut versuchen oder eine eigene KI nutzen.',
+      429
+    );
+  }
+
+  if (!response.ok) {
+    // Schlüssel- oder Konfigurationsfehler nur loggen, nicht an Nutzer geben.
+    console.error('Gemini request failed:', response.status);
+    throw new AiError('Die GetVexel-KI ist gerade nicht erreichbar.', 502);
+  }
+
+  const data = await response.json();
+
+  if (data?.promptFeedback?.blockReason) {
+    throw new AiError('Die KI hat diese Anfrage abgelehnt.', 422);
+  }
+
+  const candidate = data?.candidates?.[0];
+
+  if (!candidate || ['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII'].includes(candidate.finishReason)) {
+    throw new AiError('Die KI hat diese Anfrage abgelehnt.', 422);
+  }
+
+  if (candidate.finishReason === 'MAX_TOKENS') {
+    throw new AiError(
+      'Die Antwort der KI war zu lang und wurde abgeschnitten. Bitte formuliere den Auftrag kleiner.',
+      422
+    );
+  }
+
+  return (candidate.content?.parts || [])
+    .filter(part => typeof part.text === 'string' && !part.thought)
+    .map(part => part.text)
+    .join('');
+}
+
+async function runBuiltInAi(env, message) {
+  return env.GEMINI_API_KEY
+    ? runGemini(env, message)
+    : runCloudflareAi(env, message);
 }
 
 async function runCloudflareAi(env, message) {
@@ -2663,7 +2736,7 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
         const message = aiUserMessage(prompt, project);
         const builtIn = settings.provider === 'cloudflare';
 
-        if (builtIn && message.length > CLOUDFLARE_AI_MAX_INPUT) {
+        if (builtIn && message.length > builtInAiMaxInput(env)) {
           return textResponse(
             'Dein Projekt ist zu groß für die eingebaute KI. Nutze eine eigene KI.',
             413
@@ -2683,7 +2756,7 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
 
         try {
           if (builtIn) {
-            text = await runCloudflareAi(env, message);
+            text = await runBuiltInAi(env, message);
           } else if (settings.provider === 'anthropic') {
             text = await runAnthropic(settings, message);
           } else {
