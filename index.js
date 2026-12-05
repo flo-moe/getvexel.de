@@ -1,3 +1,4 @@
+import Anthropic from '@anthropic-ai/sdk';
 
 const SESSION_COOKIE = '__Host-getvexel-session';
 const STATE_COOKIE = '__Host-getvexel-oauth-state';
@@ -984,6 +985,16 @@ body{overflow:hidden}
 .status{height:24px;padding:3px 10px;background:#007acc;color:white;font-size:12px}
 .small{border:0;border-radius:5px;padding:8px 11px;background:#0e639c;color:white;cursor:pointer}
 .small.secondary{background:#3c3c3c}
+.ai-panel{position:fixed;top:48px;right:0;bottom:24px;width:min(380px,100%);z-index:20;display:flex;flex-direction:column;gap:10px;padding:14px;background:#252526;border-left:1px solid #3c3c3c;box-shadow:-12px 0 30px #0006;overflow:auto;font-size:13px}
+.ai-panel[hidden]{display:none}
+.ai-head{display:flex;justify-content:space-between;align-items:center}
+.ai-panel label{display:block;margin-bottom:4px;color:#aaa;font-size:12px}
+.ai-panel input,.ai-panel select,.ai-panel textarea{width:100%;padding:8px;border-radius:5px;border:1px solid #3c3c3c;background:#1e1e1e;color:#ddd;font:inherit}
+.ai-panel textarea{min-height:110px;resize:vertical}
+.ai-note{color:#999;font-size:12px;line-height:1.5}
+.ai-answer{white-space:pre-wrap;line-height:1.5;padding:10px;border-radius:5px;background:#1e1e1e;border:1px solid #333}
+.ai-answer:empty{display:none}
+.ai-answer.error{border-color:#a52b36;color:#ffb3b9}
 @media(max-width:900px){
 .workspace{grid-template-columns:140px 1fr}
 .preview{display:none}
@@ -1004,6 +1015,7 @@ body{overflow:hidden}
 <strong>GetVexel Editor</strong>
 </div>
 <div class="actions">
+<button class="small secondary" id="ai-toggle" type="button">✦ KI</button>
 <button class="small secondary" id="save" type="button">Speichern</button>
 <button class="small" id="publish" type="button">Veröffentlichen</button>
 </div>
@@ -1031,6 +1043,43 @@ body{overflow:hidden}
 </section>
 </div>
 
+<aside class="ai-panel" id="ai-panel" hidden>
+<div class="ai-head">
+<strong>✦ KI-Assistent</strong>
+<button class="small secondary" id="ai-close" type="button" aria-label="Schließen">✕</button>
+</div>
+<div>
+<label for="ai-provider">KI</label>
+<select id="ai-provider">
+<option value="cloudflare">GetVexel-KI (inklusive, mit Tageslimit)</option>
+<option value="anthropic">Eigene KI: Anthropic (Claude)</option>
+<option value="openai">Eigene KI: OpenAI-kompatibel</option>
+</select>
+</div>
+<div id="ai-own" hidden>
+<label for="ai-key">API-Schlüssel</label>
+<input id="ai-key" type="password" autocomplete="off" spellcheck="false">
+<br><br>
+<label for="ai-model">Modell</label>
+<input id="ai-model" spellcheck="false">
+<div id="ai-base-wrap"><br>
+<label for="ai-base">Basis-URL</label>
+<input id="ai-base" placeholder="https://api.openai.com/v1" spellcheck="false">
+</div>
+<p class="ai-note">Dein Schlüssel wird nur in deinem Browser gespeichert und bei jeder Anfrage direkt an den Anbieter weitergeleitet. GetVexel speichert ihn nicht.</p>
+</div>
+<div class="ai-note" id="ai-usage"></div>
+<div>
+<label for="ai-prompt">Was soll die KI tun?</label>
+<textarea id="ai-prompt" placeholder="z. B. Erstelle eine Startseite für ein Café mit Speisekarte und Kontaktformular"></textarea>
+</div>
+<div class="actions">
+<button class="small" id="ai-run" type="button">Ausführen</button>
+<button class="small secondary" id="ai-undo" type="button" hidden>Rückgängig</button>
+</div>
+<div class="ai-answer" id="ai-answer"></div>
+</aside>
+
 <div class="status" style="display:flex;justify-content:space-between"><span id="position">Zeile 1, Spalte 1</span><span id="pubstatus"></span></div>
 </div>
 
@@ -1040,7 +1089,7 @@ window.__GETVEXEL_EDIT__=${isExistingPage ? 'true' : 'false'};
 window.__GETVEXEL_PUBLISHED__=${page?.published ? 'true' : 'false'};
 window.__GETVEXEL_PAGES_ORIGIN__=${JSON.stringify(pagesOrigin).replace(/</g, '\\u003C')};
 </script>
-<script src="/editor.js?v=20261205-3" defer></script>
+<script src="/editor.js?v=20261205-4" defer></script>
 `);
 }
 
@@ -1356,6 +1405,206 @@ function editorScript() {
         }
       );
 
+      // ---------------- KI-Assistent ----------------
+
+      const AI_SETTINGS_KEY = 'getvexel-ai-settings';
+      const aiPanel = document.querySelector('#ai-panel');
+      const aiProvider = document.querySelector('#ai-provider');
+      const aiKey = document.querySelector('#ai-key');
+      const aiModel = document.querySelector('#ai-model');
+      const aiBase = document.querySelector('#ai-base');
+      const aiPrompt = document.querySelector('#ai-prompt');
+      const aiRun = document.querySelector('#ai-run');
+      const aiUndo = document.querySelector('#ai-undo');
+      const aiAnswer = document.querySelector('#ai-answer');
+      const aiUsage = document.querySelector('#ai-usage');
+      const aiDefaults = {
+        anthropic: { model: 'claude-opus-5-5' },
+        openai: { model: '', baseUrl: '' }
+      };
+
+      let aiSettings = { provider: 'cloudflare', anthropic: {}, openai: {} };
+      let aiUndoSnapshot = null;
+
+      try {
+        const stored = JSON.parse(localStorage.getItem(AI_SETTINGS_KEY) || 'null');
+        if (stored && typeof stored === 'object') {
+          aiSettings = { ...aiSettings, ...stored };
+        }
+      } catch {}
+
+      function storeAiSettings() {
+        try {
+          localStorage.setItem(AI_SETTINGS_KEY, JSON.stringify(aiSettings));
+        } catch {}
+      }
+
+      function readAiFields() {
+        const provider = aiProvider.value;
+        aiSettings.provider = provider;
+
+        if (provider !== 'cloudflare') {
+          aiSettings[provider] = {
+            apiKey: aiKey.value.trim(),
+            model: aiModel.value.trim(),
+            baseUrl: provider === 'openai' ? aiBase.value.trim() : ''
+          };
+        }
+
+        storeAiSettings();
+      }
+
+      function showAiFields() {
+        const provider = aiSettings.provider;
+        const own = provider !== 'cloudflare';
+        const saved = aiSettings[provider] || {};
+        const defaults = aiDefaults[provider] || {};
+
+        aiProvider.value = provider;
+        document.querySelector('#ai-own').hidden = !own;
+        document.querySelector('#ai-base-wrap').hidden = provider !== 'openai';
+
+        if (own) {
+          aiKey.value = saved.apiKey || '';
+          aiModel.value = saved.model || defaults.model || '';
+          aiModel.placeholder = provider === 'openai' ? 'z. B. gpt-4o' : 'claude-opus-5-5';
+          aiBase.value = saved.baseUrl || '';
+        }
+
+        refreshAiUsage();
+      }
+
+      async function refreshAiUsage() {
+        if (aiSettings.provider !== 'cloudflare') {
+          aiUsage.textContent = 'Eigene KI: Es gilt kein GetVexel-Limit, die Kosten laufen über dein eigenes Konto.';
+          return;
+        }
+
+        aiUsage.textContent = '';
+
+        try {
+          const response = await fetch('/api/ai');
+          if (!response.ok) return;
+          const usage = await response.json();
+          showAiUsage(usage);
+        } catch {}
+      }
+
+      function showAiUsage(usage) {
+        if (!usage) return;
+        aiUsage.textContent =
+          'Heute noch ' + usage.remaining + ' von ' + usage.limit +
+          ' Anfragen an die GetVexel-KI frei.';
+      }
+
+      function showAiAnswer(text, isError) {
+        aiAnswer.textContent = text;
+        aiAnswer.classList.toggle('error', Boolean(isError));
+      }
+
+      function applyFiles(next) {
+        Object.assign(files, next);
+        code.value = files[active] || '';
+        dirty = true;
+        editVersion++;
+        updatePublishStatus();
+        updateCursor();
+        updatePreview();
+      }
+
+      document.querySelector('#ai-toggle')?.addEventListener('click', () => {
+        aiPanel.hidden = !aiPanel.hidden;
+        if (!aiPanel.hidden) {
+          showAiFields();
+          aiPrompt.focus();
+        }
+      });
+
+      document.querySelector('#ai-close')?.addEventListener('click', () => {
+        aiPanel.hidden = true;
+      });
+
+      aiProvider.addEventListener('change', () => {
+        aiSettings.provider = aiProvider.value;
+        storeAiSettings();
+        showAiFields();
+      });
+
+      [aiKey, aiModel, aiBase].forEach(input => {
+        input.addEventListener('change', readAiFields);
+      });
+
+      aiRun.addEventListener('click', async () => {
+        const prompt = aiPrompt.value.trim();
+
+        if (!prompt) {
+          showAiAnswer('Bitte beschreibe zuerst, was die KI tun soll.', true);
+          return;
+        }
+
+        readAiFields();
+        saveCurrent();
+
+        const provider = aiSettings.provider;
+        const settings = provider === 'cloudflare'
+          ? { provider }
+          : { provider, ...aiSettings[provider] };
+
+        const snapshot = { ...files };
+
+        aiRun.disabled = true;
+        aiRun.textContent = 'KI arbeitet …';
+        showAiAnswer('', false);
+
+        try {
+          const response = await fetch('/api/ai', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt, project: files, settings })
+          });
+
+          if (!response.ok) {
+            showAiAnswer(await response.text(), true);
+            if (provider === 'cloudflare') refreshAiUsage();
+            return;
+          }
+
+          const data = await response.json();
+          const changed = Object.keys(data.files || {});
+
+          if (changed.length) {
+            aiUndoSnapshot = snapshot;
+            aiUndo.hidden = false;
+            applyFiles(data.files);
+          }
+
+          showAiAnswer(
+            (data.explanation || 'Fertig.') +
+            (changed.length
+              ? '\n\nGeändert: ' + changed.map(key => names[key]).join(', ') +
+                '\nNoch nicht gespeichert.'
+              : '\n\nEs wurden keine Dateien geändert.'),
+            false
+          );
+
+          showAiUsage(data.usage);
+          aiPrompt.value = '';
+        } catch {
+          showAiAnswer('Verbindung fehlgeschlagen. Bitte erneut versuchen.', true);
+        } finally {
+          aiRun.disabled = false;
+          aiRun.textContent = 'Ausführen';
+        }
+      });
+
+      aiUndo.addEventListener('click', () => {
+        if (!aiUndoSnapshot) return;
+        applyFiles(aiUndoSnapshot);
+        aiUndoSnapshot = null;
+        aiUndo.hidden = true;
+        showAiAnswer('Die Änderungen der KI wurden rückgängig gemacht.', false);
+      });
+
       // Textfeld zuerst füllen: openFile() speichert den aktuellen
       // Textfeld-Inhalt, und das leere Textfeld würde sonst den
       // geladenen HTML-Code überschreiben.
@@ -1431,6 +1680,292 @@ async function listUserPages(env, ownerSub) {
   pages.sort((a, b) => a.slug.localeCompare(b.slug));
 
   return pages;
+}
+
+// ============================================================
+// KI-ASSISTENT
+// ============================================================
+
+// Eingebaute KI (Cloudflare Workers AI) – Anfragen pro Nutzer und Tag.
+const AI_DAILY_LIMIT = 20;
+const CLOUDFLARE_AI_MODEL = '@cf/qwen/qwen2.5-coder-32b-instruct';
+// Das eingebaute Modell hat ein kleines Kontextfenster.
+const CLOUDFLARE_AI_MAX_INPUT = 60_000;
+
+const ANTHROPIC_DEFAULT_MODEL = 'claude-opus-5-5';
+// Modelle, die Effort und serverseitige Fallbacks bei Ablehnungen kennen.
+const ANTHROPIC_EFFORT_MODELS = new Set([
+  'claude-fable-5-2', 'claude-fable-5-1', 'claude-fable-5',
+  'claude-opus-5-5', 'claude-opus-5',
+  'claude-sonnet-5-5', 'claude-sonnet-5', 'claude-haiku-5-5'
+]);
+const ANTHROPIC_FALLBACK_MODELS = new Set([
+  'claude-fable-5-2', 'claude-fable-5-1',
+  'claude-opus-5-5', 'claude-opus-5', 'claude-sonnet-5-5'
+]);
+
+const AI_SYSTEM_PROMPT = `Du bist der KI-Assistent im GetVexel-Web-Editor.
+Ein Projekt besteht aus genau drei Dateien: index.html, styles.css und script.js.
+styles.css und script.js werden automatisch in die Seite eingebunden. Füge deshalb in index.html keine <link>- oder <script src>-Verweise auf diese Dateien ein.
+
+Antworte auf Deutsch. Schreibe zuerst eine kurze Erklärung (höchstens drei Sätze), was du geändert hast.
+Gib danach jede Datei, die du änderst, VOLLSTÄNDIG in einem eigenen Codeblock aus:
+\`\`\`html für index.html, \`\`\`css für styles.css und \`\`\`js für script.js.
+Dateien, die du nicht änderst, lässt du komplett weg. Gib keine anderen Codeblöcke aus.`;
+
+let aiTableReady = false;
+
+async function ensureAiTable(env) {
+  if (aiTableReady) return;
+
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS ai_usage (
+       owner_sub TEXT NOT NULL,
+       day TEXT NOT NULL,
+       count INTEGER NOT NULL DEFAULT 0,
+       PRIMARY KEY (owner_sub, day)
+     )`
+  ).run();
+
+  aiTableReady = true;
+}
+
+function aiDay() {
+  return new Date().toISOString().slice(0, 10);
+}
+
+async function aiUsage(env, ownerSub) {
+  await ensureAiTable(env);
+
+  const row = await env.DB.prepare(
+    'SELECT count FROM ai_usage WHERE owner_sub=? AND day=?'
+  ).bind(ownerSub, aiDay()).first();
+
+  const used = row?.count ?? 0;
+
+  return {
+    limit: AI_DAILY_LIMIT,
+    used,
+    remaining: Math.max(0, AI_DAILY_LIMIT - used)
+  };
+}
+
+// Reserviert atomar eine Anfrage. Gibt false zurück, wenn das Limit erreicht ist.
+async function reserveAiRequest(env, ownerSub) {
+  await ensureAiTable(env);
+
+  const result = await env.DB.prepare(
+    `INSERT INTO ai_usage (owner_sub, day, count) VALUES (?, ?, 1)
+     ON CONFLICT (owner_sub, day)
+     DO UPDATE SET count = count + 1 WHERE count < ?`
+  ).bind(ownerSub, aiDay(), AI_DAILY_LIMIT).run();
+
+  return result.meta.changes > 0;
+}
+
+async function releaseAiRequest(env, ownerSub) {
+  await env.DB.prepare(
+    `UPDATE ai_usage SET count = count - 1
+     WHERE owner_sub=? AND day=? AND count > 0`
+  ).bind(ownerSub, aiDay()).run();
+}
+
+function aiUserMessage(prompt, project) {
+  return `Aktuelle Dateien:
+
+index.html:
+\`\`\`html
+${project.html}
+\`\`\`
+
+styles.css:
+\`\`\`css
+${project.css}
+\`\`\`
+
+script.js:
+\`\`\`js
+${project.js}
+\`\`\`
+
+Auftrag:
+${prompt}`;
+}
+
+function parseAiAnswer(text) {
+  const files = {};
+  const block = /```(html|css|js|javascript)[^\n]*\n([\s\S]*?)```/gi;
+
+  let match;
+
+  while ((match = block.exec(text))) {
+    const type = match[1].toLowerCase();
+    const key = type === 'javascript' ? 'js' : type;
+    files[key] = match[2].replace(/\n$/, '');
+  }
+
+  const explanation = text
+    .replace(block, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+
+  // Ein offener Codeblock bedeutet, dass die Antwort abgeschnitten wurde.
+  const unclosed = (text.replace(block, '').match(/```/g) || []).length > 0;
+
+  return { files, explanation, unclosed };
+}
+
+class AiError extends Error {
+  constructor(message, status = 502) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function runCloudflareAi(env, message) {
+  if (!env.AI) {
+    throw new AiError('Die eingebaute KI ist nicht konfiguriert.', 500);
+  }
+
+  const result = await env.AI.run(CLOUDFLARE_AI_MODEL, {
+    messages: [
+      { role: 'system', content: AI_SYSTEM_PROMPT },
+      { role: 'user', content: message }
+    ],
+    max_tokens: 4096
+  });
+
+  return String(result?.response || '');
+}
+
+async function runAnthropic(settings, message) {
+  const client = new Anthropic({ apiKey: settings.apiKey, maxRetries: 1 });
+  const model = settings.model || ANTHROPIC_DEFAULT_MODEL;
+
+  const params = {
+    model,
+    max_tokens: 16000,
+    system: AI_SYSTEM_PROMPT,
+    messages: [{ role: 'user', content: message }]
+  };
+
+  if (ANTHROPIC_EFFORT_MODELS.has(model)) {
+    params.output_config = { effort: 'high' };
+  }
+
+  let response;
+
+  try {
+    response = ANTHROPIC_FALLBACK_MODELS.has(model)
+      ? await client.beta.messages.create({
+          ...params,
+          betas: ['server-side-fallback-2026-07-01'],
+          fallbacks: 'default'
+        })
+      : await client.messages.create(params);
+  } catch (error) {
+    if (error instanceof Anthropic.AuthenticationError) {
+      throw new AiError('Der Anthropic-API-Schlüssel ist ungültig.', 400);
+    } else if (error instanceof Anthropic.PermissionDeniedError) {
+      throw new AiError('Dein Anthropic-Konto hat keinen Zugriff auf dieses Modell.', 400);
+    } else if (error instanceof Anthropic.NotFoundError) {
+      throw new AiError(`Das Modell „${model}“ gibt es nicht.`, 400);
+    } else if (error instanceof Anthropic.BadRequestError) {
+      throw new AiError('Anthropic hat die Anfrage abgelehnt: ' + error.message, 400);
+    } else if (error instanceof Anthropic.RateLimitError) {
+      throw new AiError('Anthropic-Limit erreicht. Bitte kurz warten.', 429);
+    } else if (error instanceof Anthropic.APIError) {
+      throw new AiError(`Anthropic-Fehler (${error.status ?? 'Verbindung'}).`, 502);
+    }
+
+    throw error;
+  }
+
+  if (response.stop_reason === 'refusal') {
+    throw new AiError('Die KI hat diese Anfrage abgelehnt.', 422);
+  }
+
+  return response.content
+    .filter(block => block.type === 'text')
+    .map(block => block.text)
+    .join('');
+}
+
+// Eigene KI über eine OpenAI-kompatible Schnittstelle
+// (OpenAI, Mistral, Groq, OpenRouter, eigener Server usw.).
+async function runOpenAiCompatible(settings, message) {
+  let base;
+
+  try {
+    base = new URL(settings.baseUrl || 'https://api.openai.com/v1');
+  } catch {
+    throw new AiError('Die Basis-URL ist ungültig.', 400);
+  }
+
+  if (base.protocol !== 'https:' || base.username || base.password) {
+    throw new AiError('Die Basis-URL muss mit https:// beginnen.', 400);
+  }
+
+  if (!settings.model) {
+    throw new AiError('Bitte ein Modell angeben.', 400);
+  }
+
+  const response = await fetch(
+    base.href.replace(/\/+$/, '') + '/chat/completions',
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${settings.apiKey}`
+      },
+      body: JSON.stringify({
+        model: settings.model,
+        messages: [
+          { role: 'system', content: AI_SYSTEM_PROMPT },
+          { role: 'user', content: message }
+        ]
+      })
+    }
+  );
+
+  if (response.status === 401 || response.status === 403) {
+    throw new AiError('Der API-Schlüssel ist ungültig.', 400);
+  }
+
+  if (!response.ok) {
+    throw new AiError(`Die KI-Schnittstelle meldet Fehler ${response.status}.`, 502);
+  }
+
+  let data;
+
+  try {
+    data = await response.json();
+  } catch {
+    throw new AiError('Die KI-Schnittstelle hat keine gültige Antwort gesendet.', 502);
+  }
+
+  return String(data?.choices?.[0]?.message?.content || '');
+}
+
+function validateAiSettings(raw) {
+  const provider = String(raw?.provider || 'cloudflare');
+
+  if (!['cloudflare', 'anthropic', 'openai'].includes(provider)) {
+    throw new AiError('Unbekannter KI-Anbieter.', 400);
+  }
+
+  const settings = {
+    provider,
+    apiKey: String(raw?.apiKey || '').trim(),
+    model: String(raw?.model || '').trim().slice(0, 200),
+    baseUrl: String(raw?.baseUrl || '').trim().slice(0, 500)
+  };
+
+  if (provider !== 'cloudflare' && !settings.apiKey) {
+    throw new AiError('Bitte einen API-Schlüssel eingeben.', 400);
+  }
+
+  return settings;
 }
 
 // ============================================================
@@ -2071,6 +2606,126 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
         }
 
         return textResponse('Method nicht erlaubt.', 405);
+      }
+
+      // ------------------------------------------------------
+      // KI-ASSISTENT
+      // ------------------------------------------------------
+
+      if (path === 'api/ai') {
+        const user = await currentUser(request, env);
+
+        if (!user) {
+          return textResponse('Anmeldung erforderlich.', 401);
+        }
+
+        if (!env.DB) {
+          return textResponse('D1 ist nicht konfiguriert.', 500);
+        }
+
+        if (request.method === 'GET') {
+          return jsonResponse(await aiUsage(env, user.sub));
+        }
+
+        if (request.method !== 'POST') {
+          return textResponse('Method nicht erlaubt.', 405);
+        }
+
+        let body;
+
+        try {
+          body = await readJson(request);
+        } catch (error) {
+          return textResponse(
+            error.message === 'REQUEST_TOO_LARGE'
+              ? 'Projekt ist zu groß für die KI.'
+              : 'Ungültige Daten.',
+            error.message === 'REQUEST_TOO_LARGE' ? 413 : 400
+          );
+        }
+
+        const prompt = String(body?.prompt || '').trim().slice(0, 4000);
+
+        if (!prompt) {
+          return textResponse('Bitte beschreibe, was die KI tun soll.', 400);
+        }
+
+        let project;
+        let settings;
+
+        try {
+          project = normalizeProject(body.project);
+          settings = validateAiSettings(body.settings);
+        } catch (error) {
+          return textResponse(error.message, error.status || 400);
+        }
+
+        const message = aiUserMessage(prompt, project);
+        const builtIn = settings.provider === 'cloudflare';
+
+        if (builtIn && message.length > CLOUDFLARE_AI_MAX_INPUT) {
+          return textResponse(
+            'Dein Projekt ist zu groß für die eingebaute KI. Nutze eine eigene KI.',
+            413
+          );
+        }
+
+        // Nur die eingebaute KI zählt gegen das Tageslimit.
+        if (builtIn && !(await reserveAiRequest(env, user.sub))) {
+          return textResponse(
+            `Du hast dein Tageslimit von ${AI_DAILY_LIMIT} KI-Anfragen erreicht. ` +
+            'Morgen geht es weiter – oder du nutzt eine eigene KI.',
+            429
+          );
+        }
+
+        let text;
+
+        try {
+          if (builtIn) {
+            text = await runCloudflareAi(env, message);
+          } else if (settings.provider === 'anthropic') {
+            text = await runAnthropic(settings, message);
+          } else {
+            text = await runOpenAiCompatible(settings, message);
+          }
+        } catch (error) {
+          // Fehlgeschlagene Anfragen zählen nicht gegen das Limit.
+          if (builtIn) await releaseAiRequest(env, user.sub);
+
+          if (error instanceof AiError) {
+            return textResponse(error.message, error.status);
+          }
+
+          console.error('AI request failed:', error.name);
+          return textResponse('Die KI ist gerade nicht erreichbar.', 502);
+        }
+
+        const answer = parseAiAnswer(text);
+
+        if (answer.unclosed) {
+          return textResponse(
+            'Die Antwort der KI war zu lang und wurde abgeschnitten. ' +
+            'Bitte formuliere den Auftrag kleiner.',
+            422
+          );
+        }
+
+        const merged = { ...project, ...answer.files };
+        const size =
+          new TextEncoder().encode(merged.html).length +
+          new TextEncoder().encode(merged.css).length +
+          new TextEncoder().encode(merged.js).length;
+
+        if (size > MAX_PROJECT_SIZE) {
+          return textResponse('Das Ergebnis der KI ist zu groß.', 413);
+        }
+
+        return jsonResponse({
+          explanation: answer.explanation,
+          files: answer.files,
+          usage: builtIn ? await aiUsage(env, user.sub) : null
+        });
       }
 
       // ------------------------------------------------------
