@@ -1041,7 +1041,7 @@ window.__GETVEXEL_EDIT__=${isExistingPage ? 'true' : 'false'};
 window.__GETVEXEL_PUBLISHED__=${page?.published ? 'true' : 'false'};
 window.__GETVEXEL_PAGES_ORIGIN__=${JSON.stringify(pagesOrigin).replace(/</g, '\\u003C')};
 </script>
-<script src="/editor.js?v=20261205-2" defer></script>
+<script src="/editor.js?v=20261205-3" defer></script>
 `);
 }
 
@@ -1357,6 +1357,10 @@ function editorScript() {
         }
       );
 
+      // Textfeld zuerst füllen: openFile() speichert den aktuellen
+      // Textfeld-Inhalt, und das leere Textfeld würde sonst den
+      // geladenen HTML-Code überschreiben.
+      code.value = files.html;
       openFile('html');
       updatePublishStatus();
     }
