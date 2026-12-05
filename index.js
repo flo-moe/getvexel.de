@@ -6,7 +6,6 @@ const SESSION_DURATION = 7 * 24 * 60 * 60 * 1000;
 const MAX_PROJECT_SIZE = 1_000_000;
 const MAX_REQUEST_SIZE = 1_200_000;
 const MAX_IMAGE_SIZE = 2_097_152;
-const DEFAULT_CREDITS = 5000;
 const MAX_IMAGES_PER_USER = 50;
 
 // ============================================================
@@ -881,7 +880,7 @@ h1{letter-spacing:-2px}
 // DASHBOARD
 // ============================================================
 
-function dashboard(user, pages, pagesOrigin, credits) {
+function dashboard(user, pages, pagesOrigin) {
   const rows = pages.map(page => `
 <article class="card row">
 <div>
@@ -904,7 +903,7 @@ ${page.published ? `<a class="button secondary" href="${escapeHtml(pagesOrigin)}
 <div class="top">
 <div>
 <div class="brand">GetVexel</div>
-<div class="muted">${escapeHtml(user.email)} · ${credits} Credits</div>
+<div class="muted">${escapeHtml(user.email)}</div>
 </div>
 <div class="actions">
 <a class="button" href="/dashboard/new">+ Neue Seite</a>
@@ -1374,35 +1373,6 @@ function editorScript() {
 }
 
 // ============================================================
-// CREDITS
-// ============================================================
-
-async function monthlyCredits(env, ownerSub) {
-  if (!env.DB) return DEFAULT_CREDITS;
-
-  const month = new Date().toISOString().slice(0, 7);
-
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT OR IGNORE INTO user_credits(owner_sub, month, credits)
-       VALUES(?, ?, ?)`
-    ).bind(ownerSub, month, DEFAULT_CREDITS),
-
-    env.DB.prepare(
-      `UPDATE user_credits
-       SET month=?, credits=?
-       WHERE owner_sub=? AND month<>?`
-    ).bind(month, DEFAULT_CREDITS, ownerSub, month)
-  ]);
-
-  const account = await env.DB.prepare(
-    'SELECT credits FROM user_credits WHERE owner_sub=?'
-  ).bind(ownerSub).first();
-
-  return account?.credits ?? DEFAULT_CREDITS;
-}
-
-// ============================================================
 // DASHBOARD-SEITEN LADEN
 // ============================================================
 
@@ -1755,14 +1725,10 @@ export default {
         if (path === 'dashboard') {
           const pages = await listUserPages(env, user.sub);
 
-          const credits = env.DB
-            ? await monthlyCredits(env, user.sub)
-            : DEFAULT_CREDITS;
-
           const pagesOrigin = getPagesOrigin(env, url);
 
           return new Response(
-            dashboard(user, pages, pagesOrigin, credits),
+            dashboard(user, pages, pagesOrigin),
             { headers: privateHeaders() }
           );
         }
@@ -1831,8 +1797,6 @@ export default {
           return textResponse('D1 ist nicht konfiguriert.', 500);
         }
 
-        const credits = await monthlyCredits(env, user.sub);
-
         const result = await env.DB.prepare(
           `SELECT id, name
            FROM user_databases
@@ -1853,7 +1817,6 @@ export default {
 <div class="top">
 <div>
 <div class="brand">Meine Datenbanken</div>
-<div class="muted">${credits} Credits verfügbar</div>
 </div>
 <a class="button secondary" href="/dashboard">Zum Dashboard</a>
 </div>
@@ -2057,45 +2020,20 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
             return textResponse('Datensatz ist zu groß.', 413);
           }
 
-          await monthlyCredits(env, user.sub);
-
           const itemId = crypto.randomUUID();
 
-          const result = await env.DB.prepare(
+          await env.DB.prepare(
             `INSERT INTO database_items
               (id, database_id, owner_sub, name, json_data, created_at)
-             SELECT ?, ?, ?, ?, ?, ?
-             WHERE EXISTS (
-               SELECT 1 FROM user_credits
-               WHERE owner_sub=? AND credits>=10
-             )`
+             VALUES (?, ?, ?, ?, ?, ?)`
           ).bind(
             itemId,
             id,
             user.sub,
             String(body.name || 'Eintrag').slice(0, 80),
             jsonData,
-            Date.now(),
-            user.sub
+            Date.now()
           ).run();
-
-          if (!result.meta.changes) {
-            return textResponse('Nicht genügend Credits.', 402);
-          }
-
-          const charged = await env.DB.prepare(
-            `UPDATE user_credits
-             SET credits=credits-10
-             WHERE owner_sub=? AND credits>=10`
-          ).bind(user.sub).run();
-
-          if (!charged.meta.changes) {
-            await env.DB.prepare(
-              'DELETE FROM database_items WHERE id=? AND owner_sub=?'
-            ).bind(itemId, user.sub).run();
-
-            return textResponse('Nicht genügend Credits.', 402);
-          }
 
           return jsonResponse({ id: itemId });
         }
@@ -2103,18 +2041,6 @@ document.querySelectorAll('[data-delete-db]').forEach(button => {
         // Datenbank lesen
 
         if (request.method === 'GET') {
-          await monthlyCredits(env, user.sub);
-
-          const charged = await env.DB.prepare(
-            `UPDATE user_credits
-             SET credits=credits-5
-             WHERE owner_sub=? AND credits>=5`
-          ).bind(user.sub).run();
-
-          if (!charged.meta.changes) {
-            return textResponse('Nicht genügend Credits.', 402);
-          }
-
           const items = await env.DB.prepare(
             `SELECT id, name, json_data, created_at
              FROM database_items
